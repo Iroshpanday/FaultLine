@@ -10,6 +10,9 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from django.db import transaction
+from django.db.models import Sum
+
 from commerce.models import Order, Refund, RefundStatus
 from commerce.payments import PaymentGateway
 from stores.models import Store
@@ -22,6 +25,9 @@ class ToolContext:
     # Refunds are offered only when the caller passes a gateway. The public chat never
     # does (no approvals yet), so a shopper can't talk the agent into a refund.
     payments: PaymentGateway | None = None
+    # The agent run this conversation turn belongs to: part of every refund's
+    # idempotency key, so "the same request" means the same run asking again.
+    run_id: str = ""
 
 
 GET_ORDER_STATUS_SPEC = {
@@ -89,41 +95,69 @@ REFUND_ORDER_SPEC = {
 
 
 def refund_order(ctx: ToolContext, arguments: dict[str, Any]) -> dict[str, Any]:
-    """NAIVE v1 (E1, written this way on purpose).
+    """Refund an order exactly once, however many times it is asked (E1 fix).
 
-    It records the refund, asks the provider to pay it, and marks it done. It
-    assumes it runs once. If the provider's reply times out, PaymentTimeout
-    escapes, the agent loop retries the whole tool, and a second refund is paid.
+    The same request always gets the same idempotency key: this run, this tool,
+    this order, this amount. So whether our loop retries after a timeout or the
+    model asks a second time, the repeat finds the first refund instead of
+    paying a new one, and the provider, given the same key, pays only once.
     """
     raw = str(arguments.get("order_number", "")).strip().lstrip("#")
     if not raw.isdigit():
         return {"error": "order_number must be a whole number, e.g. 123"}
-    order = Order.objects.filter(
-        store=ctx.store, number=int(raw), customer__email__iexact=ctx.customer_email
-    ).first()
-    if order is None:
-        return {"found": False, "order_number": int(raw)}
+    number = int(raw)
+    mine = Order.objects.filter(store=ctx.store, number=number, customer__email__iexact=ctx.customer_email)
+    if not mine.exists():
+        return {"found": False, "order_number": number}
 
     try:
-        amount = Decimal(str(arguments.get("amount") or order.total)).quantize(Decimal("0.01"))
+        # Only a missing amount means "the full order"; 0 stays 0 and is refused below.
+        given = arguments.get("amount")
+        amount = Decimal(str(mine.get().total if given in (None, "") else given)).quantize(Decimal("0.01"))
     except InvalidOperation:
         return {"error": "amount must be a number, e.g. 250"}
-    if amount <= 0 or amount > order.total:
-        return {"error": f"amount must be between 0 and the order total ({order.total})"}
+    key = f"refund:{ctx.run_id}:{number}:{amount}"
 
-    refund = Refund.objects.create(
-        store=ctx.store,
-        order=order,
-        amount=amount,
-        currency=order.currency,
-        reason=str(arguments.get("reason", ""))[:200],
+    # Short transaction: lock the order row, so two refunds for it run one after
+    # the other, then find this request's refund or record it. No network call
+    # happens inside: the lock is held for milliseconds, never while we wait.
+    with transaction.atomic():
+        order = mine.select_for_update().get()
+        refund = Refund.objects.filter(store=ctx.store, idempotency_key=key).first()
+        if refund is None:
+            if amount <= 0 or amount > order.total:
+                return {"error": f"amount must be between 0 and the order total ({order.total})"}
+            already = order.refunds.exclude(status=RefundStatus.FAILED).aggregate(s=Sum("amount"))["s"] or 0
+            if already + amount > order.total:
+                return {"error": "this order has already been refunded", "already_refunded": str(already)}
+            refund = Refund.objects.create(
+                store=ctx.store,
+                order=order,
+                amount=amount,
+                currency=order.currency,
+                reason=str(arguments.get("reason", ""))[:200],
+                idempotency_key=key,
+            )
+
+    result = {"refunded": True, "order_number": number, "amount": str(amount), "currency": refund.currency}
+    if refund.status == RefundStatus.SUCCEEDED:
+        return result  # asked before and done: the same answer, no second payment
+
+    # Pending (new, or an earlier attempt whose reply never came): ask the provider
+    # with the same key. If it already paid, it returns that refund and pays nothing.
+    receipt = ctx.payments.refund(
+        order_ref=str(order.id), amount=amount, currency=refund.currency, idempotency_key=key
     )
-    receipt = ctx.payments.refund(order_ref=str(order.id), amount=amount, currency=order.currency)
     refund.status = RefundStatus.SUCCEEDED
     refund.provider_ref = receipt.provider_ref
     refund.save(update_fields=["status", "provider_ref"])
-    return {"refunded": True, "order_number": order.number, "amount": str(amount), "currency": order.currency}
+    return result
 
+
+# Tools the loop may run again after a timeout: repeating them changes nothing.
+# get_order_status only reads; refund_order is safe because of its idempotency key.
+# A new tool with side effects stays off this list until it is made idempotent.
+SAFE_TO_RETRY = {"get_order_status", "refund_order"}
 
 # name -> (spec sent to the model, function we run)
 TOOLS = {

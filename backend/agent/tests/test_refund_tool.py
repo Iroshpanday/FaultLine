@@ -70,3 +70,46 @@ def test_impossible_amounts_are_refused(amount):
 
     assert "error" in run_tool(ctx, "refund_order", {"order_number": order.number, "amount": amount})
     assert gateway.payouts == []
+
+
+def test_an_amount_of_zero_is_not_read_as_a_full_refund():
+    order = OrderFactory(total=Decimal("1250.00"))
+    gateway = FakePaymentGateway()
+    ctx = ToolContext(store=order.store, customer_email=order.customer.email, payments=gateway, run_id="r1")
+
+    assert "error" in run_tool(ctx, "refund_order", {"order_number": order.number, "amount": 0})
+    assert gateway.payouts == []
+
+
+def test_a_second_request_cannot_refund_more_than_the_order_total():
+    # Two different conversations (two runs, two keys) both ask for a full refund.
+    order = OrderFactory(number=123, total=Decimal("1250.00"))
+    gateway = FakePaymentGateway()
+
+    ask_for_refund(order, gateway)
+    llm = FakeLLM([CallTool("refund_order", {"order_number": 123}), Reply("Already refunded.")])
+    run_agent(order.store, "Refund it again", "key-2", llm, customer_email=order.customer.email, payments=gateway)
+
+    assert gateway.total_paid_out == Decimal("1250.00")
+    assert Refund.objects.count() == 1
+    assert "already been refunded" in llm.calls[1].messages[-1]["content"]
+
+
+def test_a_tool_that_is_not_safe_to_repeat_is_never_retried(monkeypatch):
+    from agent import tools
+
+    attempts = []
+
+    def send_email(ctx, arguments):
+        attempts.append(1)
+        raise TimeoutError("mail server slow")
+
+    monkeypatch.setitem(tools.TOOLS, "send_email", (tools.GET_ORDER_STATUS_SPEC, send_email))
+    monkeypatch.setattr(tools, "_offered", lambda ctx: ["get_order_status", "send_email"])
+    order = OrderFactory()
+    llm = FakeLLM([CallTool("send_email", {}), Reply("I'll check on that.")])
+
+    run_agent(order.store, "Email me", "key-1", llm, customer_email=order.customer.email)
+
+    assert len(attempts) == 1  # one try only: it might have sent already
+    assert "result is not known yet" in llm.calls[1].messages[-1]["content"]

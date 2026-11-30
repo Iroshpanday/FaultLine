@@ -37,3 +37,4 @@ class RefundFactory(factory.django.DjangoModelFactory):
     store = factory.SelfAttribute("order.store")  # always the order's own store
     amount = Decimal("250.00")
     currency = "NPR"
+    idempotency_key = factory.Sequence(lambda n: f"refund-{n}")

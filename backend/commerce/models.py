@@ -90,8 +90,9 @@ class RefundStatus(models.TextChoices):
 class Refund(models.Model):
     """Money sent back to a customer for an order.
 
-    E1 starts from this naive version on purpose: nothing here stops the same
-    refund from being recorded twice. The fix adds that (see the E1 write-up).
+    One refund request = one row, however many times it is attempted: the
+    idempotency key is unique per store, so a repeat finds the first row
+    instead of creating (and paying) a second one (E1).
     """
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -103,12 +104,19 @@ class Refund(models.Model):
     reason = models.CharField(max_length=200, blank=True)
     # The payment provider's id for this refund: how we match our row to their records.
     provider_ref = models.CharField(max_length=100, blank=True)
+    # Same request, same key: built by the caller from what makes the request unique
+    # (agent run + tool + order + amount) and sent to the provider too.
+    idempotency_key = models.CharField(max_length=100)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         constraints = [
             models.CheckConstraint(condition=Q(amount__gt=0), name="refund_amount_positive"),
             models.CheckConstraint(condition=Q(status__in=RefundStatus.values), name="refund_status_valid"),
+            # The safety net: even if code tries twice, the database stores one refund.
+            models.UniqueConstraint(
+                fields=["store", "idempotency_key"], name="refund_idempotency_key_unique_per_store"
+            ),
         ]
 
     def __str__(self):

@@ -39,12 +39,13 @@ from .llm.base import (
     RateLimited,
 )
 from .models import AgentRun, AgentRunStatus, CostSource, LLMCall, LLMCallStatus, LLMErrorCategory
-from .tools import ToolContext, run_tool, tool_specs
+from .tools import SAFE_TO_RETRY, ToolContext, run_tool, tool_specs
 
 MAX_STEPS = 5  # a model that keeps calling tools forever gets stopped here (E3)
 
-# NAIVE v1 (E1, on purpose): "a timeout is usually a blip, so try the tool again".
-# Fine for reading an order status. For a refund it pays the customer twice.
+# A timeout is often a blip, so a tool may be tried again, but only tools that are
+# safe to repeat (tools.SAFE_TO_RETRY). Retrying a refund that isn't idempotent is
+# how a customer gets paid twice (E1).
 TOOL_RETRIES = 2
 
 SYSTEM_PROMPT = (
@@ -103,7 +104,7 @@ def run_agent(
 
     # payments: only callers that may move money pass a gateway (tests, staff tools later).
     # The public chat view never does, so refund_order isn't offered there.
-    ctx = ToolContext(store=store, customer_email=customer_email, payments=payments)
+    ctx = ToolContext(store=store, customer_email=customer_email, payments=payments, run_id=str(run.id))
     specs = tool_specs(ctx)
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT.format(store_name=store.name)},
@@ -135,17 +136,18 @@ def run_agent(
 
 
 def _run_tool_with_retries(ctx: ToolContext, name: str, arguments: dict) -> dict:
-    """NAIVE v1: any tool that times out is simply run again, up to TOOL_RETRIES times.
+    """Run a tool; after a timeout, run it again only if it is safe to repeat.
 
-    It treats every tool as safe to repeat. A refund is not: its timeout may come
-    after the money already left (commerce.payments.PaymentTimeout).
+    A timeout doesn't mean the tool's work failed (a refund may already be paid),
+    so only an idempotent tool is retried. Any other tool reports the timeout.
     """
-    for attempt in range(TOOL_RETRIES + 1):
+    retries = TOOL_RETRIES if name in SAFE_TO_RETRY else 0
+    for attempt in range(retries + 1):
         try:
             return run_tool(ctx, name, arguments)
         except TimeoutError:
-            if attempt == TOOL_RETRIES:
-                return {"error": f"{name} timed out; please try again later"}
+            if attempt == retries:
+                return {"error": f"{name} timed out; its result is not known yet"}
     raise AssertionError("unreachable")
 
 
