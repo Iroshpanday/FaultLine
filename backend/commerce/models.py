@@ -64,6 +64,9 @@ class Order(models.Model):
                 condition=Q(status__in=OrderStatus.values),
                 name="order_status_valid",
             ),
+            # (id, store) is unique anyway; Postgres needs it declared so a refund can
+            # point at the pair: see "refund_order_same_store" in migration 0005.
+            models.UniqueConstraint(fields=["id", "store"], name="order_id_store_unique"),
         ]
 
         indexes = [
@@ -73,3 +76,48 @@ class Order(models.Model):
                 name="order_store_placed_at_idx",
             ),
         ]
+
+    def __str__(self):
+        return f"Order #{self.number} ({self.store})"
+
+
+class RefundStatus(models.TextChoices):
+    PENDING = "pending", "Pending"
+    SUCCEEDED = "succeeded", "Succeeded"
+    FAILED = "failed", "Failed"
+
+
+class Refund(models.Model):
+    """Money sent back to a customer for an order.
+
+    One refund request = one row, however many times it is attempted: the
+    idempotency key is unique per store, so a repeat finds the first row
+    instead of creating (and paying) a second one (E1).
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    store = models.ForeignKey("stores.Store", on_delete=models.PROTECT, related_name="refunds")
+    order = models.ForeignKey(Order, on_delete=models.PROTECT, related_name="refunds")
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    currency = models.CharField(max_length=3)
+    status = models.CharField(max_length=20, choices=RefundStatus.choices, default=RefundStatus.PENDING)
+    reason = models.CharField(max_length=200, blank=True)
+    # The payment provider's id for this refund: how we match our row to their records.
+    provider_ref = models.CharField(max_length=100, blank=True)
+    # Same request, same key: built by the caller from what makes the request unique
+    # (agent run + tool + order + amount) and sent to the provider too.
+    idempotency_key = models.CharField(max_length=100)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(condition=Q(amount__gt=0), name="refund_amount_positive"),
+            models.CheckConstraint(condition=Q(status__in=RefundStatus.values), name="refund_status_valid"),
+            # The safety net: even if code tries twice, the database stores one refund.
+            models.UniqueConstraint(
+                fields=["store", "idempotency_key"], name="refund_idempotency_key_unique_per_store"
+            ),
+        ]
+
+    def __str__(self):
+        return f"Refund {self.amount} {self.currency} on {self.order}"
